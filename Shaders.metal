@@ -65,7 +65,8 @@ kernel void rgbToSpectral(texture2d <half, access::read> rgbTexture [[texture(0)
     spectralTexture.write(half4(log2(colorShort) * alpha), gid, 0);
     spectralTexture.write(half4(log2(colorMedium) * alpha), gid, 1);
     spectralTexture.write(half4(log2(colorLong) * alpha), gid, 2);
-    spectralTexture.write(half4(alpha, max(greyRGBA.x * half(10.0), EPSILON), 1.0, 0.0), gid, 3);
+    // set roughness to 0.5 by default
+    spectralTexture.write(half4(alpha, max(greyRGBA.x * half(10.0), EPSILON), 1.0, 0.5), gid, 3);
     
 }
 
@@ -715,6 +716,70 @@ static half drawEllipseForDab(float2 center, const constant Dab *dabArray, const
 
 
 
+static void jitterColor(half4 color0, half4 color1, half4 color2, const constant Dab *dabArray, int dabIndex, const constant DabMeta *dabMeta, uint tid, half xOffset, half yOffset) {
+    half colorJitterChance = rand(yOffset + tid, xOffset + tid, dabMeta->randomSeeds.w);
+    half colorJitter = dabArray[dabIndex].colorJitter * colorJitterChance;
+    
+    uint iterations = abs(colorJitter) * 24.0 + 1.0;
+    
+    if (colorJitterChance < dabArray[dabIndex].colorJitterChance) {
+        if (colorJitter > 0.0) {
+            
+            half invColorJitter = 1.0 - colorJitter;
+            for (uint iter = 0; iter < iterations; iter++) {
+                for (uint i=0; i < 3; i++) {
+                    color0[i] = color0[i] * invColorJitter + colorJitter * color0[i + 1];
+                    color1[i] = color1[i] * invColorJitter + colorJitter * color1[i + 1];
+                    color2[i] = color2[i] * invColorJitter + colorJitter * color2[i + 1];
+                }
+                color0[3] = color0[3] * invColorJitter + colorJitter * color1[0];
+                color1[3] = color1[3] * invColorJitter + colorJitter * color2[0];
+                color2[3] = color2[3] * invColorJitter + colorJitter * color0[0];
+            }
+            
+        } else if (colorJitter < 0.0) {
+            colorJitter = -colorJitter;
+            half invColorJitter = 1.0 - colorJitter;
+            for (uint iter = 0; iter < iterations; iter++) {
+                for (uint i=3; i > 0; i--) {
+                    color0[i] = color0[i] * invColorJitter + colorJitter * color0[i - 1];
+                    color1[i] = color1[i] * invColorJitter + colorJitter * color1[i - 1];
+                    color2[i] = color2[i] * invColorJitter + colorJitter * color2[i - 1];
+                }
+                color0[0] = color0[0] * invColorJitter + colorJitter * color2[3];
+                color1[0] = color1[0] * invColorJitter + colorJitter * color0[3];
+                color2[0] = color2[0] * invColorJitter + colorJitter * color1[3];
+            }
+        }
+    }
+}
+
+static void jitterValue(half4 color0, half4 color1, half4 color2, const constant Dab *dabArray, int dabIndex, const constant DabMeta *dabMeta, uint tid, half xOffset, half yOffset) {
+    half valueJitterChance = 1.0 - rand(xOffset + tid, yOffset + tid, dabMeta->randomSeeds.y);
+    half valueJitter =  dabArray[dabIndex].valueJitter * valueJitterChance;
+    
+    if (valueJitterChance <= dabArray[dabIndex].valueJitterChance) {
+        if (valueJitter < 0.0 ) {
+            valueJitter = -valueJitter;
+            valueJitter = pow(1.0 - valueJitter, 4.0);
+            for (uint i=0; i < 4; i++) {
+                color0[i] = max(EPSILON_LOG, color0[i] / (valueJitter));
+                color1[i] = max(EPSILON_LOG, color1[i] / (valueJitter));
+                color2[i] = max(EPSILON_LOG, color2[i] / (valueJitter));
+                
+            }
+        } else {
+            valueJitter = pow(1.0 - valueJitter, 4.0);
+            
+            for (uint i=0; i < 4; i++) {
+                color0[i] *= valueJitter;
+                color1[i] *= valueJitter;
+                color2[i] *= valueJitter;
+            }
+        }
+    }
+}
+
 // draw a normal dab
 static void drawNormalDab(const constant Dab *dabArray, int dabIndex, const constant DabMeta *dabMeta, thread half4 &dstA, thread half4 &dstB, thread half4 &dstC, thread half4 &dstMeta, texture2d_array <half, access::read> lowerLayer, thread const texture2d_array<half, access::read> &smudgeBuckets, uint2 gid, uint tid) {
     
@@ -834,10 +899,9 @@ static void drawNormalDab(const constant Dab *dabArray, int dabIndex, const cons
     
     
     // calculate volume/thickness
-    half volumeTop = invSmudgeAmount * volume;
-    half volumeBottom = smudgeAmount * smudgeBucketD.y;
-    half volumeResult = (strength * (volumeTop + volumeBottom)) + eraserStrength * strengthInv * dstMeta.y;
-    volumeResult = clamp(volumeResult, half(0.0), half(10.0));
+    half volumeTop = invSmudgeAmount * volume + smudgeAmount * smudgeBucketD.y;
+    half volumeResult = max(strength * volumeTop + eraserStrength * strengthInv * dstMeta.y, eraserStrength * dstMeta.y);
+    volumeResult = clamp(volumeResult, half(0.0), half(50.0));
     
     // this is less weird than smudgeThicknessThreshold.
     // Don't paint if the brush thickness is going to add less than what is already on the canvas
@@ -874,67 +938,11 @@ static void drawNormalDab(const constant Dab *dabArray, int dabIndex, const cons
     // jitter the color channels left or right
     if ( dabArray[dabIndex].colorJitter != 0.0 && dabArray[dabIndex].colorJitterChance > 0.0) {
         
-        half colorJitterChance = rand(yOffset + tid, xOffset + tid, dabMeta->randomSeeds.w);
-        half colorJitter = dabArray[dabIndex].colorJitter * colorJitterChance;
-        
-        uint iterations = abs(colorJitter) * 24.0 + 1.0;
-        
-        if (colorJitterChance < dabArray[dabIndex].colorJitterChance) {
-            if (colorJitter > 0.0) {
-                
-                half invColorJitter = 1.0 - colorJitter;
-                for (uint iter = 0; iter < iterations; iter++) {
-                    for (uint i=0; i < 3; i++) {
-                        color0[i] = color0[i] * invColorJitter + colorJitter * color0[i + 1];
-                        color1[i] = color1[i] * invColorJitter + colorJitter * color1[i + 1];
-                        color2[i] = color2[i] * invColorJitter + colorJitter * color2[i + 1];
-                    }
-                    color0[3] = color0[3] * invColorJitter + colorJitter * color1[0];
-                    color1[3] = color1[3] * invColorJitter + colorJitter * color2[0];
-                    color2[3] = color2[3] * invColorJitter + colorJitter * color0[0];
-                }
-                
-            } else if (colorJitter < 0.0) {
-                colorJitter = -colorJitter;
-                half invColorJitter = 1.0 - colorJitter;
-                for (uint iter = 0; iter < iterations; iter++) {
-                    for (uint i=3; i > 0; i--) {
-                        color0[i] = color0[i] * invColorJitter + colorJitter * color0[i - 1];
-                        color1[i] = color1[i] * invColorJitter + colorJitter * color1[i - 1];
-                        color2[i] = color2[i] * invColorJitter + colorJitter * color2[i - 1];
-                    }
-                    color0[0] = color0[0] * invColorJitter + colorJitter * color2[3];
-                    color1[0] = color1[0] * invColorJitter + colorJitter * color0[3];
-                    color2[0] = color2[0] * invColorJitter + colorJitter * color1[3];
-                }
-            }
-        }
+        jitterColor(color0, color1, color2, dabArray, dabIndex, dabMeta, tid, xOffset, yOffset);
     }
     
     if ( dabArray[dabIndex].valueJitter != 0.0 && dabArray[dabIndex].valueJitterChance > 0.0) {
-        half valueJitterChance = 1.0 - rand(xOffset + tid, yOffset + tid, dabMeta->randomSeeds.y);
-        half valueJitter =  dabArray[dabIndex].valueJitter * valueJitterChance;
-        
-        if (valueJitterChance <= dabArray[dabIndex].valueJitterChance) {
-            if (valueJitter < 0.0 ) {
-                valueJitter = -valueJitter;
-                valueJitter = pow(1.0 - valueJitter, 4.0);
-                for (uint i=0; i < 4; i++) {
-                    color0[i] = max(EPSILON_LOG, color0[i] / (valueJitter));
-                    color1[i] = max(EPSILON_LOG, color1[i] / (valueJitter));
-                    color2[i] = max(EPSILON_LOG, color2[i] / (valueJitter));
-                    
-                }
-            } else {
-                valueJitter = pow(1.0 - valueJitter, 4.0);
-                
-                for (uint i=0; i < 4; i++) {
-                    color0[i] *= valueJitter;
-                    color1[i] *= valueJitter;
-                    color2[i] *= valueJitter;
-                }
-            }
-        }
+        jitterValue(color0, color1, color2, dabArray, dabIndex, dabMeta, tid, xOffset, yOffset);
     }
     
     // combine smudge, brush color,
@@ -1029,12 +1037,14 @@ static void overOperation(texture2d_array<half, access::read> src [[texture(0)]]
     srcL = min(srcL, 0.0) * overOp.srcThickness + dstAndLayerOpacity * min(dstL, 0.0);
 
     half opacity = srcAndLayerOpacity + dstMeta.x * dstAndLayerOpacity;// - (srcAndLayerOpacity * dstAndLayerOpacity);
-    // max out volume at 10.0 so that things aren't bumpy forever w/ many layers
-    half volume = clamp((srcThickness + dstThickness), half(0.0), half(10.0));
+    half volume = (srcThickness + dstThickness);
 
     
     half beerFac = (srcMeta.z * overOp.srcThickness + dstAndLayerOpacity * dstMeta.z);
-    half wetness = (srcMeta.w * srcAndLayerOpacity + dstAndLayerOpacity * dstMeta.w);
+    half wetness = dstMeta.w;
+    if (srcThickness > EPSILON) {
+        wetness = (srcMeta.w * overOp.srcThickness + (1.0 - overOp.srcThickness ) * dstMeta.w);
+    }
     srcMeta = half4(clamp(opacity, half(0.0), half(1.0)), volume, beerFac, wetness);
     
     dst.write(srcS, gid, 0);
